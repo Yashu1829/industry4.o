@@ -1,23 +1,32 @@
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
+#include <ESP8266HTTPClient.h>
+
 // ==========================================
-// ACOUSTIC & VIBRATION ALERT SYSTEM
-// MOBILE HOTSPOT + DIRECT WEB DASHBOARD
+// ACOUSTIC GUARD
+// LOCAL DASHBOARD + THINGSPEAK
 // ==========================================
-// 1. PIN CONFIGURATION
+
+// PIN CONFIGURATION
 #define VIBRATION_PIN D5
 #define BUZZER_PIN D6
 #define LED_PIN D7
 #define SOUND_PIN A0
-// 2. MOBILE HOTSPOT DETAILS
-const char* WIFI_SSID = "YOUR_HOTSPOT_NAME";
-const char* WIFI_PASSWORD = "YOUR_HOTSPOT_PASSWORD";
-// 3. WEB SERVER
+
+// WIFI DETAILS
+const char* WIFI_SSID = "Test";
+const char* WIFI_PASSWORD = "963963963";
+
+// THINGSPEAK
+const char* THINGSPEAK_WRITE_API_KEY = "YOUR_THINGSPEAK_WRITE_API_KEY";
+
+unsigned long lastThingSpeakUpdate = 0;
+const unsigned long THINGSPEAK_INTERVAL = 15000;
+
+// WEB SERVER
 ESP8266WebServer server(80);
-// ==========================================
+
 // SENSOR SETTINGS
-// ==========================================
-// Preserving your previously working reversed logic
 const int VIBRATION_ACTIVE = HIGH;
 int soundThreshold = 450;
 int soundValue = 0;
@@ -25,46 +34,47 @@ bool soundDetected = false;
 bool vibrationDetected = false;
 bool alertActive = false;
 bool alertSilenced = false;
-// ==========================================
+
 // SOUND FILTER
-// ==========================================
 int soundMinimum = 1023;
 int soundMaximum = 0;
 unsigned long soundWindowStart = 0;
 const unsigned long SOUND_WINDOW = 100;
-// ==========================================
+
 // VIBRATION FILTER
-// ==========================================
 int vibrationCandidate = HIGH;
 unsigned long vibrationChangeTime = 0;
 const unsigned long VIBRATION_DEBOUNCE = 30;
-// ==========================================
+
 // TIMERS
-// ==========================================
 unsigned long lastSensorRead = 0;
 unsigned long lastLedChange = 0;
 unsigned long lastBuzzerChange = 0;
 unsigned long lastWiFiAttempt = 0;
+
 const unsigned long SENSOR_INTERVAL = 1;
 const unsigned long LED_INTERVAL = 200;
 const unsigned long BUZZER_ON_TIME = 150;
 const unsigned long BUZZER_OFF_TIME = 350;
-const unsigned long WIFI_RECONNECT = 10000;
+const unsigned long WIFI_RECONNECT = 5000;
+
 bool buzzerState = false;
 bool ledState = false;
 bool previousAlert = false;
 bool serverStarted = false;
+
 // ==========================================
 // DASHBOARD HTML
 // ==========================================
+
 const char INDEX_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
 <html>
 <head>
 <meta charset="UTF-8">
-<meta name="viewport"
-content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Acoustic Guard Dashboard</title>
+
 <style>
 * {
   box-sizing: border-box;
@@ -209,7 +219,6 @@ footer {
     grid-template-columns: 1fr;
   }
 }
-
 </style>
 </head>
 
@@ -223,7 +232,6 @@ footer {
 <div class="container">
 
   <div class="card">
-
     <h3>OVERALL SYSTEM STATUS</h3>
 
     <div id="systemStatus" class="status">
@@ -233,16 +241,13 @@ footer {
     <p class="history" id="connection">
       Connecting to NodeMCU...
     </p>
-
   </div>
 
   <div class="grid">
 
     <div class="card">
       <h3>SOUND AMPLITUDE</h3>
-
       <div class="value" id="sound">--</div>
-
       <div id="soundStatus" class="normal">
         Waiting for data
       </div>
@@ -250,9 +255,7 @@ footer {
 
     <div class="card">
       <h3>VIBRATION SENSOR</h3>
-
       <div class="value" id="vibration">--</div>
-
       <div id="vibrationStatus" class="normal">
         Waiting for data
       </div>
@@ -260,93 +263,63 @@ footer {
 
     <div class="card">
       <h3>BUZZER STATUS</h3>
-
       <div class="value" id="buzzer">--</div>
-
       <div class="history">Local audio alert</div>
     </div>
 
     <div class="card">
       <h3>LED STATUS</h3>
-
       <div class="value" id="led">--</div>
-
       <div class="history">Visual alert</div>
     </div>
 
   </div>
 
   <div class="card">
-
     <h3>LIVE SOUND HISTORY</h3>
-
     <canvas id="soundChart"></canvas>
-
-    <p class="history">
-      Recent sound amplitude readings
-    </p>
-
+    <p class="history">Recent sound amplitude readings</p>
   </div>
 
   <div class="card">
-
     <h3>VIBRATION HISTORY</h3>
-
     <canvas id="vibrationChart"></canvas>
-
-    <p class="history">
-      1 = Vibration detected, 0 = Normal
-    </p>
-
+    <p class="history">1 = Vibration detected, 0 = Normal</p>
   </div>
 
   <div class="card">
-
     <h3>SOUND THRESHOLD SETTINGS</h3>
 
     <label>Current threshold</label>
 
-    <input
-      type="number"
-      id="threshold"
-      min="1"
-      max="1023"
-      value="450">
+    <input type="number" id="threshold"
+      min="1" max="1023" value="450">
 
     <button class="apply" onclick="applyThreshold()">
       APPLY THRESHOLD
     </button>
-
   </div>
 
   <div class="card">
-
     <h3>REMOTE ALERT CONTROLS</h3>
 
-    <button class="silence"
-      onclick="sendCommand('silence')">
+    <button class="silence" onclick="sendCommand('silence')">
       SILENCE BUZZER
     </button>
 
-    <button class="reset"
-      onclick="sendCommand('reset')">
+    <button class="reset" onclick="sendCommand('reset')">
       RESET ALERT
     </button>
 
-    <p class="history" id="message">
-      Ready
-    </p>
-
+    <p class="history" id="message">Ready</p>
   </div>
 
   <div class="card">
-
     <h3>RECENT ALERT HISTORY</h3>
 
     <div id="eventHistory">
       <div class="event">Waiting for events...</div>
     </div>
-
   </div>
 
 </div>
@@ -402,16 +375,12 @@ async function updateDashboard() {
     document.getElementById("led").innerText =
       data.led ? "ON" : "OFF";
 
-    const status =
-      document.getElementById("systemStatus");
+    const status = document.getElementById("systemStatus");
 
     if (data.alert) {
-
       status.innerText = "ALERT DETECTED";
       status.className = "status alert";
-
     } else {
-
       status.innerText = "SYSTEM NORMAL";
       status.className = "status";
     }
@@ -430,7 +399,6 @@ async function updateDashboard() {
       vibrationHistory.shift();
     }
 
-    // Event history
     if (data.alert && !lastAlert) {
       addEvent("Alert detected");
     }
@@ -448,12 +416,7 @@ async function updateDashboard() {
     lastSound = data.soundDetected;
 
     drawChart("soundChart", soundHistory, 1023);
-
-    drawChart(
-      "vibrationChart",
-      vibrationHistory,
-      1
-    );
+    drawChart("vibrationChart", vibrationHistory, 1);
 
   }
 
@@ -485,11 +448,8 @@ function addEvent(message) {
 function drawChart(id, values, maxValue) {
 
   const canvas = document.getElementById(id);
-
   const ctx = canvas.getContext("2d");
-
   const rect = canvas.getBoundingClientRect();
-
   const ratio = window.devicePixelRatio || 1;
 
   canvas.width = rect.width * ratio;
@@ -524,11 +484,9 @@ function drawChart(id, values, maxValue) {
 
   values.forEach((value, index) => {
 
-    let x =
-      index * width / (maxPoints - 1);
+    let x = index * width / (maxPoints - 1);
 
-    let y =
-      height - (value / maxValue) * (height - 10) - 5;
+    let y = height - (value / maxValue) * (height - 10) - 5;
 
     if (index === 0) {
       ctx.moveTo(x, y);
@@ -578,7 +536,6 @@ async function applyThreshold() {
       value < 1 || value > 1023) {
 
     alert("Enter a value between 1 and 1023");
-
     return;
   }
 
@@ -609,7 +566,6 @@ async function applyThreshold() {
 }
 
 setInterval(updateDashboard, 500);
-
 updateDashboard();
 
 </script>
@@ -638,8 +594,7 @@ void readSoundSensor() {
 
     soundValue = soundMaximum - soundMinimum;
 
-    soundDetected =
-      soundValue > soundThreshold;
+    soundDetected = soundValue > soundThreshold;
 
     soundMinimum = 1023;
     soundMaximum = 0;
@@ -657,13 +612,11 @@ void readVibrationSensor() {
   int reading = digitalRead(VIBRATION_PIN);
 
   if (reading != vibrationCandidate) {
-
     vibrationCandidate = reading;
     vibrationChangeTime = millis();
   }
 
-  if (millis() - vibrationChangeTime >=
-      VIBRATION_DEBOUNCE) {
+  if (millis() - vibrationChangeTime >= VIBRATION_DEBOUNCE) {
 
     vibrationDetected =
       vibrationCandidate == VIBRATION_ACTIVE;
@@ -676,8 +629,7 @@ void readVibrationSensor() {
 
 void localAlert() {
 
-  alertActive =
-    soundDetected || vibrationDetected;
+  alertActive = soundDetected || vibrationDetected;
 
   if (!alertActive) {
 
@@ -712,14 +664,12 @@ void localAlert() {
 
     ledState = !ledState;
 
-    digitalWrite(LED_PIN,
-                 ledState ? HIGH : LOW);
+    digitalWrite(LED_PIN, ledState ? HIGH : LOW);
   }
 
   if (alertSilenced) {
 
     buzzerState = false;
-
     digitalWrite(BUZZER_PIN, LOW);
 
     return;
@@ -788,7 +738,6 @@ void handleData() {
 void handleControl() {
 
   String command = server.arg("plain");
-
   command.trim();
 
   if (command == "silence") {
@@ -798,48 +747,37 @@ void handleControl() {
     }
 
     buzzerState = false;
-
     digitalWrite(BUZZER_PIN, LOW);
 
-    server.send(200, "text/plain",
-                "Buzzer silenced");
-
+    server.send(200, "text/plain", "Buzzer silenced");
   }
 
   else if (command == "reset") {
 
     alertSilenced = false;
 
-    server.send(200, "text/plain",
-                "Silence reset");
-
+    server.send(200, "text/plain", "Silence reset");
   }
 
   else if (command.startsWith("threshold=")) {
 
-    int value =
-      command.substring(10).toInt();
+    int value = command.substring(10).toInt();
 
     if (value >= 1 && value <= 1023) {
 
       soundThreshold = value;
 
-      server.send(200, "text/plain",
-                  "Threshold updated");
+      server.send(200, "text/plain", "Threshold updated");
 
     } else {
 
-      server.send(400, "text/plain",
-                  "Invalid threshold");
+      server.send(400, "text/plain", "Invalid threshold");
     }
-
   }
 
   else {
 
-    server.send(400, "text/plain",
-                "Unknown command");
-
+    server.send(400, "text/plain", "Unknown command");
   }
 }
 
@@ -852,13 +790,7 @@ void startWebServer() {
   if (serverStarted) return;
 
   server.on("/", HTTP_GET, []() {
-
-    server.send_P(
-      200,
-      "text/html",
-      INDEX_HTML
-    );
-
+    server.send_P(200, "text/html", INDEX_HTML);
   });
 
   server.on("/api/data", HTTP_GET, handleData);
@@ -866,9 +798,7 @@ void startWebServer() {
   server.on("/api/control", HTTP_POST, handleControl);
 
   server.onNotFound([]() {
-
     server.send(404, "text/plain", "Page not found");
-
   });
 
   server.begin();
@@ -884,18 +814,68 @@ void startWebServer() {
 
 void connectWiFi() {
 
-  if (WiFi.status() == WL_CONNECTED) {
-    return;
-  }
+  if (WiFi.status() == WL_CONNECTED) return;
 
   if (millis() - lastWiFiAttempt >= WIFI_RECONNECT) {
 
     lastWiFiAttempt = millis();
 
-    Serial.println("Reconnecting to mobile hotspot...");
+    Serial.println("Wi-Fi disconnected. Retrying hotspot connection...");
 
+    WiFi.disconnect();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
+}
+
+// ==========================================
+// THINGSPEAK UPLOAD
+// ==========================================
+
+void sendToThingSpeak() {
+
+  if (WiFi.status() != WL_CONNECTED) {
+    return;
+  }
+
+  if (millis() - lastThingSpeakUpdate < THINGSPEAK_INTERVAL) {
+    return;
+  }
+
+  lastThingSpeakUpdate = millis();
+
+  WiFiClient client;
+  HTTPClient http;
+
+  String url = "http://api.thingspeak.com/update?api_key=";
+  url += THINGSPEAK_WRITE_API_KEY;
+  url += "&field1=";
+  url += String(soundValue);
+  url += "&field2=";
+  url += String(vibrationDetected ? 1 : 0);
+
+  Serial.println("Uploading data to ThingSpeak...");
+
+  http.begin(client, url);
+
+  int httpCode = http.GET();
+
+  if (httpCode > 0) {
+
+    String response = http.getString();
+
+    Serial.print("HTTP Response: ");
+    Serial.println(httpCode);
+
+    Serial.print("ThingSpeak Entry ID: ");
+    Serial.println(response);
+
+  } else {
+
+    Serial.print("ThingSpeak upload failed: ");
+    Serial.println(http.errorToString(httpCode));
+  }
+
+  http.end();
 }
 
 // ==========================================
@@ -915,9 +895,7 @@ void setup() {
 
   soundWindowStart = millis();
 
-  vibrationCandidate =
-    digitalRead(VIBRATION_PIN);
-
+  vibrationCandidate = digitalRead(VIBRATION_PIN);
   vibrationChangeTime = millis();
 
   Serial.println();
@@ -925,11 +903,12 @@ void setup() {
   Serial.println("ACOUSTIC GUARD STARTING");
   Serial.println("================================");
 
-  // CONNECT TO MOBILE HOTSPOT
+  // WIFI CONNECTION
 
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
-
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  WiFi.setAutoReconnect(true);
 
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
@@ -941,9 +920,7 @@ void setup() {
          millis() - startTime < 20000) {
 
     delay(500);
-
     Serial.print(".");
-
   }
 
   Serial.println();
@@ -956,18 +933,16 @@ void setup() {
     Serial.println(WIFI_SSID);
 
     Serial.print("NodeMCU IP Address: ");
-
     Serial.println(WiFi.localIP());
 
   } else {
 
     Serial.println("WIFI CONNECTION FAILED!");
-
-    Serial.println("Local sensor monitoring remains active.");
-
+    Serial.println("Check hotspot name, password and 2.4 GHz band.");
+    Serial.println("Monitoring remains active; retrying in loop.");
   }
 
-  // START SERVER EVEN IF WIFI IS NOT READY
+  // START WEB SERVER
 
   startWebServer();
 
@@ -982,20 +957,18 @@ void loop() {
 
   unsigned long now = millis();
 
-  // LOCAL SENSOR MONITORING
+  // SENSOR MONITORING
 
   if (now - lastSensorRead >= SENSOR_INTERVAL) {
 
     lastSensorRead = now;
 
     readSoundSensor();
-
     readVibrationSensor();
-
     localAlert();
   }
 
-  // NETWORK SERVICE
+  // WEB SERVER
 
   server.handleClient();
 
@@ -1003,19 +976,20 @@ void loop() {
 
   connectWiFi();
 
-  // PRINT NEW IP AFTER RECONNECTION
+  // THINGSPEAK UPLOAD
+
+  sendToThingSpeak();
+
+  // PRINT IP AFTER CONNECTION
 
   static bool wasConnected = false;
 
-  bool connected =
-    WiFi.status() == WL_CONNECTED;
+  bool connected = WiFi.status() == WL_CONNECTED;
 
   if (connected && !wasConnected) {
 
     Serial.print("Dashboard IP: ");
-
     Serial.println(WiFi.localIP());
-
   }
 
   wasConnected = connected;
