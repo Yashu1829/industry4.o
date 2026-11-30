@@ -1,0 +1,1024 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+// ==========================================
+// ACOUSTIC & VIBRATION ALERT SYSTEM
+// MOBILE HOTSPOT + DIRECT WEB DASHBOARD
+// ==========================================
+// 1. PIN CONFIGURATION
+#define VIBRATION_PIN D5
+#define BUZZER_PIN D6
+#define LED_PIN D7
+#define SOUND_PIN A0
+// 2. MOBILE HOTSPOT DETAILS
+const char* WIFI_SSID = "YOUR_HOTSPOT_NAME";
+const char* WIFI_PASSWORD = "YOUR_HOTSPOT_PASSWORD";
+// 3. WEB SERVER
+ESP8266WebServer server(80);
+// ==========================================
+// SENSOR SETTINGS
+// ==========================================
+// Preserving your previously working reversed logic
+const int VIBRATION_ACTIVE = HIGH;
+int soundThreshold = 450;
+int soundValue = 0;
+bool soundDetected = false;
+bool vibrationDetected = false;
+bool alertActive = false;
+bool alertSilenced = false;
+// ==========================================
+// SOUND FILTER
+// ==========================================
+int soundMinimum = 1023;
+int soundMaximum = 0;
+unsigned long soundWindowStart = 0;
+const unsigned long SOUND_WINDOW = 100;
+// ==========================================
+// VIBRATION FILTER
+// ==========================================
+int vibrationCandidate = HIGH;
+unsigned long vibrationChangeTime = 0;
+const unsigned long VIBRATION_DEBOUNCE = 30;
+// ==========================================
+// TIMERS
+// ==========================================
+unsigned long lastSensorRead = 0;
+unsigned long lastLedChange = 0;
+unsigned long lastBuzzerChange = 0;
+unsigned long lastWiFiAttempt = 0;
+const unsigned long SENSOR_INTERVAL = 1;
+const unsigned long LED_INTERVAL = 200;
+const unsigned long BUZZER_ON_TIME = 150;
+const unsigned long BUZZER_OFF_TIME = 350;
+const unsigned long WIFI_RECONNECT = 10000;
+bool buzzerState = false;
+bool ledState = false;
+bool previousAlert = false;
+bool serverStarted = false;
+// ==========================================
+// DASHBOARD HTML
+// ==========================================
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<meta name="viewport"
+content="width=device-width, initial-scale=1">
+<title>Acoustic Guard Dashboard</title>
+<style>
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, sans-serif;
+  background: #101827;
+  color: white;
+}
+
+header {
+  padding: 22px;
+  background: #182437;
+  border-bottom: 1px solid #304057;
+}
+
+header h2 {
+  margin: 0;
+  color: #4ade80;
+}
+
+header p {
+  color: #9caec5;
+  margin-bottom: 0;
+}
+
+.container {
+  max-width: 1050px;
+  margin: auto;
+  padding: 20px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 15px;
+}
+
+.card {
+  background: #1c2a3e;
+  padding: 22px;
+  border-radius: 14px;
+  border: 1px solid #304057;
+  margin-bottom: 15px;
+}
+
+.card h3 {
+  color: #a9bad0;
+  font-size: 14px;
+  margin-top: 0;
+}
+
+.value {
+  font-size: 34px;
+  font-weight: bold;
+  margin: 15px 0;
+}
+
+.normal {
+  color: #4ade80;
+}
+
+.danger {
+  color: #fb7185;
+}
+
+.status {
+  padding: 12px;
+  border-radius: 9px;
+  text-align: center;
+  font-weight: bold;
+  background: #163e32;
+  color: #4ade80;
+}
+
+.status.alert {
+  background: #571d2a;
+  color: #fb7185;
+}
+
+button {
+  padding: 13px;
+  border: none;
+  border-radius: 8px;
+  font-weight: bold;
+  cursor: pointer;
+  margin: 5px;
+  color: white;
+}
+
+.silence {
+  background: #dc3545;
+}
+
+.reset {
+  background: #2563eb;
+}
+
+.apply {
+  background: #16a34a;
+}
+
+input {
+  width: 100%;
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: 7px;
+  border: 1px solid #52647d;
+  background: #101827;
+  color: white;
+  font-size: 17px;
+}
+
+canvas {
+  width: 100%;
+  height: 180px;
+}
+
+.history {
+  color: #b8c5d6;
+  font-size: 13px;
+}
+
+.event {
+  padding: 9px;
+  border-bottom: 1px solid #35465d;
+  font-size: 13px;
+  color: #cbd5e1;
+}
+
+footer {
+  text-align: center;
+  color: #8fa1b8;
+  padding: 25px;
+  font-size: 12px;
+}
+
+@media(max-width:600px) {
+  .grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+</style>
+</head>
+
+<body>
+
+<header>
+  <h2>ACOUSTIC GUARD</h2>
+  <p>IoT Sound & Vibration Monitoring System</p>
+</header>
+
+<div class="container">
+
+  <div class="card">
+
+    <h3>OVERALL SYSTEM STATUS</h3>
+
+    <div id="systemStatus" class="status">
+      CONNECTING...
+    </div>
+
+    <p class="history" id="connection">
+      Connecting to NodeMCU...
+    </p>
+
+  </div>
+
+  <div class="grid">
+
+    <div class="card">
+      <h3>SOUND AMPLITUDE</h3>
+
+      <div class="value" id="sound">--</div>
+
+      <div id="soundStatus" class="normal">
+        Waiting for data
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>VIBRATION SENSOR</h3>
+
+      <div class="value" id="vibration">--</div>
+
+      <div id="vibrationStatus" class="normal">
+        Waiting for data
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>BUZZER STATUS</h3>
+
+      <div class="value" id="buzzer">--</div>
+
+      <div class="history">Local audio alert</div>
+    </div>
+
+    <div class="card">
+      <h3>LED STATUS</h3>
+
+      <div class="value" id="led">--</div>
+
+      <div class="history">Visual alert</div>
+    </div>
+
+  </div>
+
+  <div class="card">
+
+    <h3>LIVE SOUND HISTORY</h3>
+
+    <canvas id="soundChart"></canvas>
+
+    <p class="history">
+      Recent sound amplitude readings
+    </p>
+
+  </div>
+
+  <div class="card">
+
+    <h3>VIBRATION HISTORY</h3>
+
+    <canvas id="vibrationChart"></canvas>
+
+    <p class="history">
+      1 = Vibration detected, 0 = Normal
+    </p>
+
+  </div>
+
+  <div class="card">
+
+    <h3>SOUND THRESHOLD SETTINGS</h3>
+
+    <label>Current threshold</label>
+
+    <input
+      type="number"
+      id="threshold"
+      min="1"
+      max="1023"
+      value="450">
+
+    <button class="apply" onclick="applyThreshold()">
+      APPLY THRESHOLD
+    </button>
+
+  </div>
+
+  <div class="card">
+
+    <h3>REMOTE ALERT CONTROLS</h3>
+
+    <button class="silence"
+      onclick="sendCommand('silence')">
+      SILENCE BUZZER
+    </button>
+
+    <button class="reset"
+      onclick="sendCommand('reset')">
+      RESET ALERT
+    </button>
+
+    <p class="history" id="message">
+      Ready
+    </p>
+
+  </div>
+
+  <div class="card">
+
+    <h3>RECENT ALERT HISTORY</h3>
+
+    <div id="eventHistory">
+      <div class="event">Waiting for events...</div>
+    </div>
+
+  </div>
+
+</div>
+
+<footer>
+  Acoustic Guard | Direct ESP8266 Dashboard
+</footer>
+
+<script>
+
+let soundHistory = [];
+let vibrationHistory = [];
+let eventHistory = [];
+
+let lastAlert = false;
+let lastVibration = false;
+let lastSound = false;
+
+const maxPoints = 40;
+
+async function updateDashboard() {
+
+  try {
+
+    const response = await fetch('/api/data', {
+      cache: 'no-store'
+    });
+
+    if (!response.ok) {
+      throw new Error("Server error");
+    }
+
+    const data = await response.json();
+
+    document.getElementById("connection").innerText =
+      "Connected to NodeMCU";
+
+    document.getElementById("sound").innerText =
+      data.sound;
+
+    document.getElementById("vibration").innerText =
+      data.vibration ? "YES" : "NO";
+
+    document.getElementById("soundStatus").innerText =
+      data.soundDetected ? "LOUD SOUND DETECTED" : "NORMAL";
+
+    document.getElementById("vibrationStatus").innerText =
+      data.vibration ? "VIBRATION DETECTED" : "NORMAL";
+
+    document.getElementById("buzzer").innerText =
+      data.buzzer ? "ON" : "OFF";
+
+    document.getElementById("led").innerText =
+      data.led ? "ON" : "OFF";
+
+    const status =
+      document.getElementById("systemStatus");
+
+    if (data.alert) {
+
+      status.innerText = "ALERT DETECTED";
+      status.className = "status alert";
+
+    } else {
+
+      status.innerText = "SYSTEM NORMAL";
+      status.className = "status";
+    }
+
+    document.getElementById("threshold").value =
+      data.threshold;
+
+    soundHistory.push(data.sound);
+
+    vibrationHistory.push(
+      data.vibration ? 1 : 0
+    );
+
+    if (soundHistory.length > maxPoints) {
+      soundHistory.shift();
+      vibrationHistory.shift();
+    }
+
+    // Event history
+    if (data.alert && !lastAlert) {
+      addEvent("Alert detected");
+    }
+
+    if (data.vibration && !lastVibration) {
+      addEvent("Vibration detected");
+    }
+
+    if (data.soundDetected && !lastSound) {
+      addEvent("Loud sound detected");
+    }
+
+    lastAlert = data.alert;
+    lastVibration = data.vibration;
+    lastSound = data.soundDetected;
+
+    drawChart("soundChart", soundHistory, 1023);
+
+    drawChart(
+      "vibrationChart",
+      vibrationHistory,
+      1
+    );
+
+  }
+
+  catch(error) {
+
+    document.getElementById("connection").innerText =
+      "Connection lost. Reconnecting...";
+
+  }
+}
+
+function addEvent(message) {
+
+  let time = new Date().toLocaleTimeString();
+
+  eventHistory.unshift(time + " - " + message);
+
+  if (eventHistory.length > 15) {
+    eventHistory.pop();
+  }
+
+  document.getElementById("eventHistory").innerHTML =
+    eventHistory.map(item =>
+      '<div class="event">' + item + '</div>'
+    ).join("");
+
+}
+
+function drawChart(id, values, maxValue) {
+
+  const canvas = document.getElementById(id);
+
+  const ctx = canvas.getContext("2d");
+
+  const rect = canvas.getBoundingClientRect();
+
+  const ratio = window.devicePixelRatio || 1;
+
+  canvas.width = rect.width * ratio;
+  canvas.height = 180 * ratio;
+
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+
+  const width = rect.width;
+  const height = 180;
+
+  ctx.clearRect(0, 0, width, height);
+
+  ctx.strokeStyle = "#35465d";
+
+  for (let i = 0; i < 4; i++) {
+
+    let y = i * height / 3;
+
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(width, y);
+    ctx.stroke();
+
+  }
+
+  if (values.length < 2) return;
+
+  ctx.strokeStyle = "#4ade80";
+  ctx.lineWidth = 2;
+
+  ctx.beginPath();
+
+  values.forEach((value, index) => {
+
+    let x =
+      index * width / (maxPoints - 1);
+
+    let y =
+      height - (value / maxValue) * (height - 10) - 5;
+
+    if (index === 0) {
+      ctx.moveTo(x, y);
+    } else {
+      ctx.lineTo(x, y);
+    }
+
+  });
+
+  ctx.stroke();
+}
+
+async function sendCommand(action) {
+
+  try {
+
+    const response = await fetch('/api/control', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain'
+      },
+      body: action
+    });
+
+    document.getElementById("message").innerText =
+      await response.text();
+
+    updateDashboard();
+
+  }
+
+  catch(error) {
+
+    document.getElementById("message").innerText =
+      "Command failed";
+
+  }
+
+}
+
+async function applyThreshold() {
+
+  const value =
+    Number(document.getElementById("threshold").value);
+
+  if (!Number.isInteger(value) ||
+      value < 1 || value > 1023) {
+
+    alert("Enter a value between 1 and 1023");
+
+    return;
+  }
+
+  try {
+
+    const response = await fetch('/api/control', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'text/plain'
+      },
+      body: 'threshold=' + value
+    });
+
+    document.getElementById("message").innerText =
+      await response.text();
+
+    updateDashboard();
+
+  }
+
+  catch(error) {
+
+    document.getElementById("message").innerText =
+      "Threshold update failed";
+
+  }
+
+}
+
+setInterval(updateDashboard, 500);
+
+updateDashboard();
+
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ==========================================
+// SOUND SENSOR
+// ==========================================
+
+void readSoundSensor() {
+
+  int reading = analogRead(SOUND_PIN);
+
+  if (reading < soundMinimum) {
+    soundMinimum = reading;
+  }
+
+  if (reading > soundMaximum) {
+    soundMaximum = reading;
+  }
+
+  if (millis() - soundWindowStart >= SOUND_WINDOW) {
+
+    soundValue = soundMaximum - soundMinimum;
+
+    soundDetected =
+      soundValue > soundThreshold;
+
+    soundMinimum = 1023;
+    soundMaximum = 0;
+
+    soundWindowStart = millis();
+  }
+}
+
+// ==========================================
+// VIBRATION SENSOR
+// ==========================================
+
+void readVibrationSensor() {
+
+  int reading = digitalRead(VIBRATION_PIN);
+
+  if (reading != vibrationCandidate) {
+
+    vibrationCandidate = reading;
+    vibrationChangeTime = millis();
+  }
+
+  if (millis() - vibrationChangeTime >=
+      VIBRATION_DEBOUNCE) {
+
+    vibrationDetected =
+      vibrationCandidate == VIBRATION_ACTIVE;
+  }
+}
+
+// ==========================================
+// LOCAL ALERT
+// ==========================================
+
+void localAlert() {
+
+  alertActive =
+    soundDetected || vibrationDetected;
+
+  if (!alertActive) {
+
+    alertSilenced = false;
+
+    buzzerState = false;
+    ledState = false;
+
+    digitalWrite(BUZZER_PIN, LOW);
+    digitalWrite(LED_PIN, LOW);
+
+    previousAlert = false;
+
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (!previousAlert) {
+
+    previousAlert = true;
+
+    buzzerState = true;
+    lastBuzzerChange = now;
+
+    digitalWrite(BUZZER_PIN, HIGH);
+  }
+
+  if (now - lastLedChange >= LED_INTERVAL) {
+
+    lastLedChange = now;
+
+    ledState = !ledState;
+
+    digitalWrite(LED_PIN,
+                 ledState ? HIGH : LOW);
+  }
+
+  if (alertSilenced) {
+
+    buzzerState = false;
+
+    digitalWrite(BUZZER_PIN, LOW);
+
+    return;
+  }
+
+  if (buzzerState &&
+      now - lastBuzzerChange >= BUZZER_ON_TIME) {
+
+    buzzerState = false;
+    lastBuzzerChange = now;
+
+    digitalWrite(BUZZER_PIN, LOW);
+  }
+
+  else if (!buzzerState &&
+           now - lastBuzzerChange >= BUZZER_OFF_TIME) {
+
+    buzzerState = true;
+    lastBuzzerChange = now;
+
+    digitalWrite(BUZZER_PIN, HIGH);
+  }
+}
+
+// ==========================================
+// API: SENSOR DATA
+// ==========================================
+
+void handleData() {
+
+  String json = "{";
+
+  json += "\"sound\":";
+  json += String(soundValue);
+
+  json += ",\"soundDetected\":";
+  json += soundDetected ? "true" : "false";
+
+  json += ",\"vibration\":";
+  json += vibrationDetected ? "true" : "false";
+
+  json += ",\"alert\":";
+  json += alertActive ? "true" : "false";
+
+  json += ",\"buzzer\":";
+  json += buzzerState ? "true" : "false";
+
+  json += ",\"led\":";
+  json += ledState ? "true" : "false";
+
+  json += ",\"silenced\":";
+  json += alertSilenced ? "true" : "false";
+
+  json += ",\"threshold\":";
+  json += String(soundThreshold);
+
+  json += "}";
+
+  server.send(200, "application/json", json);
+}
+
+// ==========================================
+// API: DASHBOARD CONTROLS
+// ==========================================
+
+void handleControl() {
+
+  String command = server.arg("plain");
+
+  command.trim();
+
+  if (command == "silence") {
+
+    if (alertActive) {
+      alertSilenced = true;
+    }
+
+    buzzerState = false;
+
+    digitalWrite(BUZZER_PIN, LOW);
+
+    server.send(200, "text/plain",
+                "Buzzer silenced");
+
+  }
+
+  else if (command == "reset") {
+
+    alertSilenced = false;
+
+    server.send(200, "text/plain",
+                "Silence reset");
+
+  }
+
+  else if (command.startsWith("threshold=")) {
+
+    int value =
+      command.substring(10).toInt();
+
+    if (value >= 1 && value <= 1023) {
+
+      soundThreshold = value;
+
+      server.send(200, "text/plain",
+                  "Threshold updated");
+
+    } else {
+
+      server.send(400, "text/plain",
+                  "Invalid threshold");
+    }
+
+  }
+
+  else {
+
+    server.send(400, "text/plain",
+                "Unknown command");
+
+  }
+}
+
+// ==========================================
+// START WEB SERVER
+// ==========================================
+
+void startWebServer() {
+
+  if (serverStarted) return;
+
+  server.on("/", HTTP_GET, []() {
+
+    server.send_P(
+      200,
+      "text/html",
+      INDEX_HTML
+    );
+
+  });
+
+  server.on("/api/data", HTTP_GET, handleData);
+
+  server.on("/api/control", HTTP_POST, handleControl);
+
+  server.onNotFound([]() {
+
+    server.send(404, "text/plain", "Page not found");
+
+  });
+
+  server.begin();
+
+  serverStarted = true;
+
+  Serial.println("WEB SERVER STARTED");
+}
+
+// ==========================================
+// WIFI CONNECTION
+// ==========================================
+
+void connectWiFi() {
+
+  if (WiFi.status() == WL_CONNECTED) {
+    return;
+  }
+
+  if (millis() - lastWiFiAttempt >= WIFI_RECONNECT) {
+
+    lastWiFiAttempt = millis();
+
+    Serial.println("Reconnecting to mobile hotspot...");
+
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
+
+// ==========================================
+// SETUP
+// ==========================================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  pinMode(VIBRATION_PIN, INPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED_PIN, OUTPUT);
+
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED_PIN, LOW);
+
+  soundWindowStart = millis();
+
+  vibrationCandidate =
+    digitalRead(VIBRATION_PIN);
+
+  vibrationChangeTime = millis();
+
+  Serial.println();
+  Serial.println("================================");
+  Serial.println("ACOUSTIC GUARD STARTING");
+  Serial.println("================================");
+
+  // CONNECT TO MOBILE HOTSPOT
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.setSleepMode(WIFI_NONE_SLEEP);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+
+  Serial.print("Connecting to mobile hotspot");
+
+  unsigned long startTime = millis();
+
+  while (WiFi.status() != WL_CONNECTED &&
+         millis() - startTime < 20000) {
+
+    delay(500);
+
+    Serial.print(".");
+
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WIFI CONNECTED!");
+
+    Serial.print("Network: ");
+    Serial.println(WIFI_SSID);
+
+    Serial.print("NodeMCU IP Address: ");
+
+    Serial.println(WiFi.localIP());
+
+  } else {
+
+    Serial.println("WIFI CONNECTION FAILED!");
+
+    Serial.println("Local sensor monitoring remains active.");
+
+  }
+
+  // START SERVER EVEN IF WIFI IS NOT READY
+
+  startWebServer();
+
+  Serial.println("SYSTEM READY");
+}
+
+// ==========================================
+// MAIN LOOP
+// ==========================================
+
+void loop() {
+
+  unsigned long now = millis();
+
+  // LOCAL SENSOR MONITORING
+
+  if (now - lastSensorRead >= SENSOR_INTERVAL) {
+
+    lastSensorRead = now;
+
+    readSoundSensor();
+
+    readVibrationSensor();
+
+    localAlert();
+  }
+
+  // NETWORK SERVICE
+
+  server.handleClient();
+
+  // WIFI RECONNECTION
+
+  connectWiFi();
+
+  // PRINT NEW IP AFTER RECONNECTION
+
+  static bool wasConnected = false;
+
+  bool connected =
+    WiFi.status() == WL_CONNECTED;
+
+  if (connected && !wasConnected) {
+
+    Serial.print("Dashboard IP: ");
+
+    Serial.println(WiFi.localIP());
+
+  }
+
+  wasConnected = connected;
+
+  yield();
+}
